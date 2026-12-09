@@ -7,6 +7,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 
 const [output, stableEntry, candidateEntry] = process.argv.slice(2).map((value) => path.resolve(value));
 assert(output && stableEntry, "Usage: node prefix-proof.mjs OUTPUT STABLE_ENTRY [CANDIDATE_ENTRY]");
@@ -118,6 +119,26 @@ const candidateState = path.join(output, "candidate-resume");
 await mkdir(seedState);
 const configBytes = JSON.stringify(config, null, 2) + "\n";
 await writeFile(path.join(seedState, "openclaw.json"), configBytes);
+const configMigrations = {};
+const migrationKeys = new Set(["skillWorkshopPlugin", "modelPolicyAllowlist", "skillLibraryToolSplit"]);
+
+function inspectSettings(saved) {
+  const { meta, ...settings } = JSON.parse(saved);
+  const migrations = meta?.migrations ?? {};
+  assert(Object.keys(meta ?? {}).every((key) => key === "lastTouchedVersion" || key === "migrations"),
+    "Unexpected configuration metadata");
+  assert(meta?.lastTouchedVersion === undefined || /^2026\.12\.[56]$/.test(meta.lastTouchedVersion),
+    "Unexpected configuration writer version");
+  assert(Object.entries(migrations).every(([key, value]) => migrationKeys.has(key) && value === true),
+    "Unexpected configuration migration");
+  const workshopMigrated = isDeepStrictEqual(settings.plugins?.allow, ["google", "skill-workshop"]);
+  if (workshopMigrated) {
+    assert.equal(migrations.skillWorkshopPlugin, true);
+    settings.plugins.allow = ["google"];
+  }
+  assert(isDeepStrictEqual(settings, config), "Operator settings changed beyond the observed Workshop migration");
+  return { flags: Object.keys(migrations).sort(), workshopMigrated };
+}
 
 async function withGateway(name, state, entry, callback) {
   const home = path.join(state, "home");
@@ -163,7 +184,7 @@ async function withGateway(name, state, entry, callback) {
       const json = JSON.parse(stdout.slice(line));
       assert.equal(json.result?.meta?.agentMeta?.sessionId, sessionId, "Existing session ID must be preserved");
     });
-    assert.equal(await readFile(env.OPENCLAW_CONFIG_PATH, "utf8"), configBytes, "Saved settings changed");
+    configMigrations[name] = inspectSettings(await readFile(env.OPENCLAW_CONFIG_PATH, "utf8"));
   } finally {
     if (server.exitCode === null) {
       server.kill("SIGTERM");
@@ -235,7 +256,8 @@ try {
   await cp(seedState, candidateState, { recursive: true });
   const stable = await resume("stable", stableState, stableEntry);
   const candidate = candidateEntry ? await resume("candidate", candidateState, candidateEntry) : undefined;
-  const result = { sessionResumed: true, realReadToolExecuted: true, configPreserved: true, stable, candidate };
+  const result = { sessionResumed: true, realReadToolExecuted: true, configPreserved: true,
+    configMigrations, stable, candidate };
   await writeFile(path.join(output, "result.json"), JSON.stringify(result, null, 2) + "\n");
   console.log(JSON.stringify(result, null, 2));
 } finally {
